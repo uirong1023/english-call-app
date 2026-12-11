@@ -130,7 +130,7 @@ public class Bridge {
     // ---------- AI settings (kept in native storage, never shown back in full) ----------
 
     @JavascriptInterface public String aiConfig() {
-        String p = LlmClient.prov(Store.get(ctx, "provider", "gemini"));
+        String p = LlmClient.prov(Store.get(ctx, "provider", "local"));
         return obj("provider", p,
                 "hasGemini", !Store.get(ctx, "key_gemini", "").isEmpty(),
                 "hasGroq", !Store.get(ctx, "key_groq", "").isEmpty(),
@@ -160,6 +160,30 @@ public class Bridge {
 
     @JavascriptInterface public void setModel(String p, String model) {
         Store.set(ctx, "model_" + LlmClient.prov(p), model == null ? null : model.trim());
+    }
+
+    // ---------- on-phone model ----------
+
+    @JavascriptInterface public String modelInfo() { return LocalLlm.status(ctx).toString(); }
+
+    @JavascriptInterface public void modelDownload() {
+        if (LocalLlm.downloading) return;
+        new Thread(() -> LocalLlm.download(ctx, st -> emit("model", st)), "model-dl").start();
+    }
+
+    @JavascriptInterface public void modelCancel() { LocalLlm.cancel = true; }
+
+    @JavascriptInterface public void modelDelete() {
+        io.execute(() -> {
+            LocalLlm.delete(ctx);
+            emit("model", LocalLlm.status(ctx));
+        });
+    }
+
+    @JavascriptInterface public void llmWarm() {
+        if (!"local".equals(LlmClient.prov(Store.get(ctx, "provider", "local")))) return;
+        if (!LocalLlm.ready(ctx)) return;
+        io.execute(() -> LocalLlm.warm(ctx));
     }
 
     @JavascriptInterface public void llm(String id, String req) {

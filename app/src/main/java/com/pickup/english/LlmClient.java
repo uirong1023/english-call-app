@@ -34,7 +34,8 @@ final class LlmClient {
     static String prov(String p) {
         if ("claude".equals(p)) return "claude";
         if ("groq".equals(p)) return "groq";
-        return "gemini";
+        if ("gemini".equals(p)) return "gemini";
+        return "local";
     }
 
     /** Pasted keys often carry spaces, line breaks or invisible characters. Keep only printable ASCII. */
@@ -50,7 +51,8 @@ final class LlmClient {
     }
 
     static String call(Context c, JSONObject req) throws Exception {
-        String provider = prov(Store.get(c, "provider", "gemini"));
+        String provider = prov(Store.get(c, "provider", "local"));
+        if ("local".equals(provider)) return local(c, req);
         String key = Store.get(c, "key_" + provider, "");
         String model = Store.get(c, "model_" + provider, "");
         return call(provider, key, model, req);
@@ -89,6 +91,33 @@ final class LlmClient {
             }
         }
         throw last != null ? last : new Exception("EMPTY");
+    }
+
+    /** On-phone model. Call turns reuse one running context; other requests are one-off. */
+    static String local(Context c, JSONObject req) throws Exception {
+        if (!LocalLlm.ready(c)) throw new Exception("NOMODEL");
+        String system = req.optString("system", "");
+        JSONArray msgs = req.optJSONArray("messages");
+        if (msgs == null) msgs = new JSONArray();
+        try {
+            if (req.optBoolean("chat", false)) return LocalLlm.generate(c, system, msgs);
+            StringBuilder u = new StringBuilder();
+            for (int i = 0; i < msgs.length(); i++) {
+                JSONObject m = msgs.getJSONObject(i);
+                if (u.length() > 0) u.append("\n\n");
+                u.append(m.optString("text", ""));
+            }
+            String out = LocalLlm.oneShot(c, system, u.toString());
+            if (out.isEmpty()) throw new Exception("EMPTY");
+            return out;
+        } catch (OutOfMemoryError e) {
+            LocalLlm.release();
+            throw err("LOCALFAIL", "메모리가 모자란다");
+        } catch (Exception e) {
+            String m = String.valueOf(e.getMessage());
+            if (m.startsWith("NOMODEL") || m.startsWith("EMPTY")) throw e;
+            throw err("LOCALFAIL", m);
+        }
     }
 
     // ---------- Gemini ----------
