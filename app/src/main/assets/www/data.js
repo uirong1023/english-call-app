@@ -155,3 +155,158 @@ function hintPrompt(f, opt) {
     'Reply with only JSON: {"options": [{"en": "...", "ko": "자연스러운 한국어 뜻"}]}'
   ].join('\n');
 }
+
+/* ---------- expressions the app can spot by itself (used with the on-phone AI) ---------- */
+// re: regular expression source matched case-insensitively against what the friend said.
+const EXPR = [
+  { term: 'lock in', re: "\\block(?:ed|ing)? in\\b", ko: '딴짓 끊고 제대로 집중하다', when: '시험이나 할 일 앞두고 이제 진짜 집중해야 할 때' },
+  { term: 'have a crush on', re: "\\b(?:have|has|had|got) a (?:huge |big |little |small )?crush on\\b|\\bcrush on\\b", ko: '~를 좋아하다 (짝사랑)', when: '누군가한테 마음이 갈 때' },
+  { term: "I'm down", re: "\\b(?:i'?m|i am|we'?re|you down|are you down|so down) ?(?:so )?down\\b|\\bi'?m down\\b|\\bdown for\\b", ko: '좋아, 할래 (찬성)', when: '뭐 하자는 제안에 좋다고 할 때' },
+  { term: 'low-key', re: "\\blow[- ]?key\\b", ko: '은근히, 살짝', when: '대놓고 말하긴 좀 그런데 사실은 그럴 때' },
+  { term: 'high-key', re: "\\bhigh[- ]?key\\b", ko: '대놓고, 완전', when: '숨길 생각 없이 진심일 때' },
+  { term: 'for real', re: "\\bfor real\\b", ko: '진짜로, 레알', when: '진심이라고 강조하거나 "진짜?" 하고 되물을 때' },
+  { term: "I'm dead", re: "\\bi'?m (?:literally )?dead\\b|\\bdying\\b", ko: '너무 웃겨 죽겠다', when: '뭔가 엄청 웃길 때' },
+  { term: "that's wild", re: "\\b(?:that'?s|it'?s|so) (?:actually |literally )?wild\\b", ko: '말도 안 된다, 대박', when: '놀랍거나 황당한 얘기를 들었을 때' },
+  { term: "that's crazy", re: "\\b(?:that'?s|it'?s|so) (?:actually |literally )?crazy\\b", ko: '미쳤다, 대박이다', when: '놀라운 얘기에 반응할 때' },
+  { term: "I'm cooked", re: "\\b(?:i'?m|we'?re|you'?re) (?:so |actually |literally )?cooked\\b", ko: '망했다', when: '시험이나 상황이 끝장났다 싶을 때' },
+  { term: "it's not that deep", re: "\\bnot that deep\\b", ko: '그렇게 심각한 거 아니야', when: '별일 아닌데 너무 신경 쓰는 친구한테' },
+  { term: 'my bad', re: "\\bmy bad\\b", ko: '내 잘못, 미안', when: '가볍게 사과할 때' },
+  { term: 'bet', re: "(?:^|[.!?,] )bet\\b", ko: '오케이, 콜', when: '제안이나 약속에 좋다고 할 때' },
+  { term: 'say less', re: "\\bsay less\\b", ko: '더 말 안 해도 돼, 바로 콜', when: '말 끝나기도 전에 완전 찬성일 때' },
+  { term: 'no cap', re: "\\bno cap\\b", ko: '구라 아니고 진짜', when: '내 말이 진짜라고 강조할 때' },
+  { term: 'it hits different', re: "\\bhits? different\\b", ko: '느낌이 확 다르다 (더 좋다)', when: '특정 상황에서 뭔가가 유독 좋을 때' },
+  { term: "I'm obsessed", re: "\\bobsessed\\b", ko: '완전 빠졌다', when: '뭔가에 푹 빠졌을 때' },
+  { term: "it's giving", re: "\\bit'?s giving\\b", ko: '~ 느낌 난다', when: '어떤 분위기나 느낌을 말할 때' },
+  { term: 'main character energy', re: "\\bmain character\\b", ko: '주인공 같은 분위기', when: '자기가 영화 주인공인 것처럼 당당할 때' },
+  { term: 'touch grass', re: "\\btouch(?:ing)? grass\\b", ko: '밖에 좀 나가라 (폰·게임 그만)', when: '인터넷이나 게임만 하는 친구 놀릴 때' },
+  { term: 'vibe', re: "\\bvib(?:e|es|ing|ey)\\b", ko: '분위기, 느낌 / 즐기다', when: '분위기나 느낌이 좋다고 할 때' },
+  { term: 'sus', re: "\\bsus\\b", ko: '수상하다', when: '뭔가 이상하고 의심스러울 때' },
+  { term: 'slay', re: "\\bslay(?:ed|ing|s)?\\b", ko: '완전 잘했다, 찢었다', when: '누가 뭔가를 멋지게 해냈을 때' },
+  { term: 'mid', re: "\\b(?:kinda |pretty |so |was |is |it'?s |that'?s )mid\\b", ko: '그저 그렇다, 별로', when: '기대보다 평범할 때' },
+  { term: 'ate', re: "\\b(?:ate|ate that|ate it)(?: up)?(?=[.!?, ]|$)(?! (?:a|an|some|the|my|lunch|dinner|breakfast)\\b)", ko: '완전 잘했다, 찢었다', when: '누가 뭔가를 기가 막히게 해냈을 때' },
+  { term: "I'm screaming", re: "\\bi'?m screaming\\b", ko: '웃겨서 소리 지르는 중', when: '진짜 웃긴 얘기 들었을 때' },
+  { term: 'big mood', re: "\\bbig mood\\b|\\bmood\\.", ko: '완전 내 얘기다, 공감', when: '상대 상황에 격하게 공감할 때' },
+  { term: 'rent free', re: "\\brent[- ]free\\b", ko: '머릿속에서 안 떠나다', when: '어떤 생각이 계속 맴돌 때' },
+  { term: 'spill the tea', re: "\\bspill\\b|\\bthe tea\\b", ko: '썰 풀어 봐', when: '가십이나 무슨 일 있었는지 듣고 싶을 때' },
+  { term: 'sending me', re: "\\bsending me\\b|\\bsent me\\b", ko: '너무 웃기다', when: '뭔가 웃길 때' },
+  { term: 'I got you', re: "\\bi got you\\b|\\bgot you covered\\b", ko: '내가 챙겨 줄게, 걱정 마', when: '도와주겠다고 할 때' },
+  { term: "you're good", re: "\\byou'?re good\\b|\\ball good\\b", ko: '괜찮아, 신경 쓰지 마', when: '상대가 미안해할 때' },
+  { term: 'hang out', re: "\\bhang(?:ing|s)? out\\b|\\bhung out\\b", ko: '같이 놀다', when: '친구랑 그냥 같이 시간 보낼 때' },
+  { term: 'grab food', re: "\\bgrab (?:some )?(?:food|lunch|dinner|a bite|boba|coffee|something to eat)\\b", ko: '간단히 뭐 먹다', when: '같이 밥이나 간식 먹자고 할 때' },
+  { term: 'chill', re: "\\bchill(?:ing|ed)?\\b", ko: '편하게 쉬다 / 느긋한', when: '그냥 쉬거나 분위기가 편할 때' },
+  { term: 'no way', re: "\\bno way\\b", ko: '말도 안 돼, 진짜?', when: '믿기 힘든 얘기 들었을 때' },
+  { term: "I'm so done", re: "\\bi'?m (?:so |literally )?done\\b", ko: '진짜 질렸다, 못 해 먹겠다', when: '뭔가에 지쳤을 때' },
+  { term: 'freak out', re: "\\bfreak(?:ed|ing|s)? out\\b", ko: '기겁하다, 멘붕 오다', when: '놀라거나 당황했을 때' },
+  { term: 'end up', re: "\\bend(?:ed|s)? up\\b", ko: '결국 ~하게 되다', when: '계획과 달리 결국 그렇게 됐을 때' },
+  { term: 'be into', re: "\\b(?:i'?m|you'?re|he'?s|she'?s|they'?re|are you|really|so) into\\b", ko: '~에 빠져 있다, 좋아하다', when: '좋아하는 걸 말할 때' },
+  { term: 'figure it out', re: "\\bfigur(?:e|ed|ing) (?:it|that|this|things) out\\b", ko: '어떻게든 알아내다, 해결하다', when: '방법을 찾아낼 때' },
+  { term: 'kinda', re: "\\bkinda\\b", ko: '좀, 약간 (kind of)', when: '말을 부드럽게 할 때' },
+  { term: 'lowkey obsessed', re: "\\blow[- ]?key obsessed\\b", ko: '은근 완전 빠졌다', when: '좋아하는 걸 살짝 쑥스럽게 말할 때' },
+  { term: 'same', re: "(?:^|[.!?] )same(?:[.!?]|$| here)", ko: '나도', when: '나도 그렇다고 짧게 공감할 때' },
+  { term: 'not gonna lie', re: "\\bnot gonna lie\\b", ko: '솔직히 말하면', when: '솔직한 생각을 말할 때' },
+  { term: 'to be honest', re: "\\bto be honest\\b", ko: '솔직히', when: '솔직한 생각을 말할 때' },
+  { term: 'what\'s up', re: "\\bwhat'?s up\\b|\\bsup\\b", ko: '뭐 해? 잘 지내?', when: '가볍게 인사할 때' },
+  { term: 'catch up', re: "\\bcatch(?:ing)? up\\b", ko: '밀린 얘기 하다', when: '오랜만에 근황 나눌 때' },
+  { term: 'stressed out', re: "\\bstressed(?: out)?\\b", ko: '스트레스 받은', when: '할 게 많아서 힘들 때' },
+  { term: 'pull an all-nighter', re: "\\ball[- ]nighter\\b", ko: '밤새다', when: '시험이나 과제 때문에 밤샐 때' },
+  { term: 'cram', re: "\\bcram(?:ming|med)?\\b", ko: '벼락치기하다', when: '시험 직전에 몰아서 공부할 때' },
+  { term: 'ace', re: "\\bac(?:e|ed|ing) (?:it|the|that|my|your)\\b", ko: '완전 잘 보다, 만점 받다', when: '시험이나 발표를 잘했을 때' },
+  { term: 'bomb', re: "\\bbomb(?:ed)? (?:it|the|that|my)\\b", ko: '(시험을) 망치다', when: '시험이나 발표를 망쳤을 때' },
+  { term: 'ghost', re: "\\bghost(?:ed|ing)?\\b", ko: '갑자기 연락을 끊다, 잠수 타다', when: '연락이 갑자기 끊겼을 때' },
+  { term: 'hype', re: "\\bhype(?:d)?\\b", ko: '엄청 기대되는, 신난', when: '뭔가가 엄청 기대될 때' },
+  { term: "I'm hyped", re: "\\bi'?m (?:so )?hyped\\b", ko: '완전 신난다', when: '뭔가가 엄청 기대될 때' },
+  { term: "that's fire", re: "\\b(?:that'?s|it'?s|so|is|was) (?:actually |literally )?fire\\b|\\bfire\\.", ko: '완전 멋지다, 끝내준다', when: '음악·옷·음식이 진짜 좋을 때' },
+  { term: 'goated', re: "\\bgoated\\b|\\bthe goat\\b", ko: '역대급이다', when: '최고라고 칭찬할 때' },
+  { term: 'W / L', re: "\\b(?:that'?s|such|a|huge|big) (?:a )?(?:w|l)\\b", ko: 'W는 이득·승리, L은 손해·패배', when: '잘된 일이나 망한 일에 한마디 할 때' },
+  { term: "it's a whole thing", re: "\\bwhole thing\\b", ko: '얘기하자면 길다', when: '복잡한 사정이 있을 때' },
+  { term: 'random', re: "\\bso random\\b|\\bthat'?s random\\b", ko: '뜬금없다', when: '갑자기 엉뚱한 일이 생겼을 때' },
+  { term: "I can't even", re: "\\bi can'?t even\\b", ko: '말도 안 나온다', when: '너무 어이없거나 감정이 넘칠 때' },
+  { term: 'vibe check', re: "\\bvibe check\\b", ko: '기분·분위기 체크', when: '요즘 어떤지 가볍게 물을 때' },
+  { term: 'down bad', re: "\\bdown bad\\b", ko: '(누굴) 너무 좋아해서 정신 못 차림', when: '짝사랑에 푹 빠진 친구 놀릴 때' },
+  { term: 'shoot your shot', re: "\\bshoot (?:your|my|his|her) shot\\b", ko: '용기 내서 고백·시도해 보다', when: '좋아하는 사람한테 말 걸어 보라고 할 때' },
+  { term: 'give it a shot', re: "\\bgive it a (?:shot|try|go)\\b", ko: '한번 해 보다', when: '해 볼까 말까 할 때' },
+  { term: 'no worries', re: "\\bno worries\\b", ko: '괜찮아, 걱정 마', when: '상대가 미안해하거나 고마워할 때' },
+  { term: 'what are you up to', re: "\\bwhat (?:are|r) you up to\\b|\\bwhat'?ve you been up to\\b", ko: '뭐 하고 지내?', when: '근황 물을 때' },
+  { term: "I'm beat", re: "\\bi'?m (?:so )?beat\\b", ko: '완전 지쳤다', when: '너무 피곤할 때' },
+  { term: 'binge', re: "\\bbing(?:e|ed|ing)\\b", ko: '몰아서 보다', when: '드라마를 한 번에 몰아볼 때' }
+].map((x) => Object.assign(x, { rx: new RegExp(x.re, 'i') }));
+
+function findExpr(text) {
+  const t = String(text || '');
+  const out = [];
+  for (const x of EXPR) {
+    const m = t.match(x.rx);
+    if (!m) continue;
+    if (out.some((o) => o.term === x.term)) continue;
+    // a longer, more specific expression already covers this spot
+    if (x.term === 'low-key' && out.some((o) => o.term === 'lowkey obsessed')) continue;
+    out.push({ term: x.term, ko: x.ko, when: x.when, hit: m[0].replace(/^[.!?,]\s*/, '').trim() });
+  }
+  return out;
+}
+
+/* ---------- shorter prompts for the small model that runs on the phone ---------- */
+const LOCAL_LEVEL = {
+  easy: 'Use simple words and short sentences.',
+  mid: 'Talk naturally but keep sentences fairly simple.',
+  native: 'Talk exactly like you would with an American friend.'
+};
+
+function localPersonaPrompt(f, opt) {
+  const name = opt.nick || 'your friend';
+  const mem = (opt.memory && opt.memory.facts) || [];
+  const threads = ((opt.memory && opt.memory.threads) || []).filter((t) => t.who === f.id).slice(0, 3);
+  const lines = [
+    `You are ${f.name}, ${f.age}, from ${f.city}. ${f.bio}`,
+    `You are on a phone call with ${name}, a high school student in Korea who is learning English. You are friends.`,
+    opt.mode === 'incoming' ? 'You called them.' : 'They called you.',
+    `Something on your mind today: ${opt.seed}.`,
+    '',
+    'Rules:',
+    '- Talk like a real American teenager on the phone. Reply in 1 or 2 short sentences, then usually ask one question.',
+    `- Use everyday casual phrases teens really say, like: I need to lock in, I'm so down, low-key, for real, that's wild, I'm dead, it's not that deep, I'm cooked, bet, hang out, no way. ${opt.slang === 'high' ? 'Use them a lot.' : opt.slang === 'low' ? 'Use one now and then.' : 'Use about one per reply.'}`,
+    `- ${LOCAL_LEVEL[opt.level] || LOCAL_LEVEL.mid}`,
+    '- Plain spoken words only. No emoji, no lists, no actions in asterisks, no name labels.',
+    '- Keep it clean and friendly. Never flirt with them.',
+    '- If they write Korean, guess what they mean and answer in English.',
+    '- Text in [square brackets] is a note from the app. Follow it and never mention it.',
+    '- When you say goodbye and the call is over, end that reply with [bye].'
+  ];
+  if (mem.length || threads.length) {
+    lines.push('', 'What you remember about them (only bring one up if it fits, never as your first line):');
+    for (const x of mem.slice(0, 10)) lines.push('- ' + x.t);
+    for (const x of threads) lines.push(`- still going on, ${agoText(x.at)}: ${x.t}`);
+  }
+  return lines.join('\n');
+}
+
+function localFixPrompt() {
+  return [
+    'You help a Korean high school student speak natural English.',
+    'You get sentences the student said on a phone call. Pick up to 3 that have a real grammar mistake or sound unnatural, and rewrite each the way an American teenager would say it.',
+    'Ignore small speech recognition errors. Skip sentences that are already fine.',
+    'Write one line per fix, exactly like this:',
+    'original sentence => better sentence',
+    'If every sentence is fine, write only: NONE'
+  ].join('\n');
+}
+
+function localMemoryPrompt() {
+  return [
+    'Read what a student said on a phone call with a friend.',
+    'Write short notes a friend would remember for next time, one per line:',
+    'FACT: a lasting fact about the student (their school, hobbies, likes, people in their life, plans)',
+    'ONGOING: something still in progress the friend could ask about later (an exam next week, a tournament, a trip)',
+    'Only use what the student said. At most 4 lines. Skip anything about health, money or family problems.',
+    'If there is nothing worth remembering, write only: NONE'
+  ].join('\n');
+}
+
+function localHintPrompt(f, opt) {
+  return [
+    `A Korean student is on an English phone call with ${f.name}. Suggest 2 short, natural things the student could say next. ${LOCAL_LEVEL[opt.level] || LOCAL_LEVEL.mid}`,
+    'One should answer or react, the other should ask something back. Under 14 words each.',
+    'Write exactly 2 lines, each like this:',
+    'English sentence | 한국어 뜻'
+  ].join('\n');
+}

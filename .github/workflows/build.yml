@@ -17,7 +17,7 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
       # Keep the same signing key between builds so a new APK installs over the old one.
       - name: Restore signing key
@@ -30,6 +30,17 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew --no-daemon assembleRelease
+
+      - name: Show on-device model API (dev builds)
+        if: always() && github.ref != 'refs/heads/main'
+        run: |
+          J=$(find ~/.gradle/caches -name 'tasks-genai-*-api.jar' | head -1)
+          [ -z "$J" ] && J=$(find ~/.gradle/caches -path '*tasks-genai*' -name '*.jar' | head -1)
+          echo "$J"
+          unzip -l "$J" | grep llminference | head -40
+          for c in LlmInference 'LlmInference$LlmInferenceOptions$Builder' LlmInferenceSession 'LlmInferenceSession$LlmInferenceSessionOptions$Builder' PromptTemplates 'PromptTemplates$Builder'; do
+            javap -cp "$J" "com.google.mediapipe.tasks.genai.llminference.$c" 2>&1 | head -40
+          done
 
       - name: Rename APK
         run: cp app/build/outputs/apk/release/app-release.apk Pickup-1.0.${{ github.run_number }}.apk
