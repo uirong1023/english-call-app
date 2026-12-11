@@ -129,11 +129,23 @@ const ERR = {
   BUSY: 'AI 서버가 바쁘다. 잠깐 뒤에 다시 해 봐라.',
   NETWORK: '인터넷 연결을 확인해 봐라.',
   TIMEOUT: '답이 너무 늦게 왔다. 다시 해 봐라.',
-  EMPTY: 'AI가 빈 답을 보냈다. 다시 해 봐라.'
+  EMPTY: 'AI가 빈 답을 보냈다. 다시 해 봐라.',
+  REGION: '이 AI가 지금 있는 곳에서는 안 된다고 한다. 설정에서 다른 AI로 바꿔 봐라.',
+  HTTP: 'AI 서버가 요청을 거절했다.'
 };
-function errText(e) {
+function errParts(e) {
   const m = String((e && e.message) || e || '');
-  return ERR[m] || ('문제가 생겼다: ' + m.slice(0, 120));
+  const i = m.indexOf('|');
+  const code = (i < 0 ? m : m.slice(0, i)).trim();
+  const detail = i < 0 ? '' : m.slice(i + 1).trim();
+  const key = code.startsWith('HTTP') ? 'HTTP' : code;
+  if (key === 'QUOTA' && /limit:\s*0\b/.test(detail)) return { text: '이 키는 무료 사용량이 0으로 막혀 있다. 설정에서 Groq로 바꿔서 써 봐라.', detail };
+  return { text: ERR[key] || ('문제가 생겼다: ' + m.slice(0, 160)), detail: ERR[key] ? (key === 'HTTP' && !detail ? code : detail) : '' };
+}
+function errText(e) { return errParts(e).text; }
+function errHtml(e) {
+  const p = errParts(e);
+  return esc(p.text) + (p.detail ? `<span class="errdetail">${esc(p.detail)}</span>` : '');
 }
 
 function parseJSON(text) {
@@ -505,10 +517,18 @@ function renderSettings(el) {
   let ai = {};
   try { ai = JSON.parse(N.aiConfig()); } catch (e) {}
   const prov = ai.provider || 'gemini';
-  const has = prov === 'claude' ? ai.hasClaude : ai.hasGemini;
-  const tail = prov === 'claude' ? ai.tailClaude : ai.tailGemini;
-  const model = prov === 'claude' ? ai.modelClaude : ai.modelGemini;
-  const def = prov === 'claude' ? ai.defClaude : ai.defGemini;
+  const P = { gemini: 'Gemini', groq: 'Groq', claude: 'Claude' }[prov] || 'Gemini';
+  const has = ai['has' + P];
+  const tail = ai['tail' + P];
+  const model = ai['model' + P];
+  const def = ai['def' + P];
+  const PH = { gemini: 'AIza로 시작', groq: 'gsk_로 시작', claude: 'sk-ant-로 시작' };
+  const HELP = {
+    gemini: 'Google AI Studio에서 무료로 받는다. 키는 이 폰 안에만 저장되고 다른 데로 안 나간다.',
+    groq: 'Groq 사이트에서 가입하면 무료 키를 준다. 카드 등록 없이 하루에 꽤 많이 쓸 수 있다. 키는 이 폰 안에만 저장된다.',
+    claude: 'Claude 키는 console.anthropic.com에서 만들고, 쓴 만큼 돈이 나간다. Claude 앱 구독(Pro)과는 따로다.'
+  };
+  const KEYURL = { gemini: 'https://aistudio.google.com/apikey', groq: 'https://console.groq.com/keys', claude: 'https://console.anthropic.com/settings/keys' };
   let info = {};
   try { info = JSON.parse(N.info()); } catch (e) {}
   const segBtn = (k, v, label) => `<button data-set="${k}" data-v="${v}" aria-pressed="${String(S[k]) === String(v)}">${label}</button>`;
@@ -518,15 +538,14 @@ function renderSettings(el) {
 
     <div class="group"><h3>AI 연결</h3>
       <div class="field">
-        <div class="seg"><button data-prov="gemini" aria-pressed="${prov === 'gemini'}">Gemini (무료)</button><button data-prov="claude" aria-pressed="${prov === 'claude'}">Claude</button></div>
+        <div class="seg"><button data-prov="gemini" aria-pressed="${prov === 'gemini'}">Gemini</button><button data-prov="groq" aria-pressed="${prov === 'groq'}">Groq</button><button data-prov="claude" aria-pressed="${prov === 'claude'}">Claude</button></div>
+        <div class="help">Gemini와 Groq는 무료, Claude는 유료다. 하나가 안 되면 다른 걸로 바꿔 봐라.</div>
       </div>
       <div class="field">
         <label for="key">API 키</label>
-        <div class="keyrow"><input id="key" class="input mono" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="${has ? '저장됨 · 끝자리 ' + esc(tail) : (prov === 'claude' ? 'sk-ant-로 시작' : 'AIza로 시작')}"><button class="btn small" data-x="savekey">저장</button></div>
+        <div class="keyrow"><input id="key" class="input mono" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="${has ? '저장됨 · 끝자리 ' + esc(tail) : PH[prov]}"><button class="btn small" data-x="savekey">저장</button></div>
         <div class="status ${has ? 'ok' : ''}" id="aistatus"><span class="d"></span><span>${has ? '키가 저장돼 있다' : '아직 키가 없다'}</span></div>
-        <div class="help">${prov === 'claude'
-          ? 'Claude 키는 console.anthropic.com에서 만들고, 쓴 만큼 돈이 나간다. Claude 앱 구독(Pro)과는 따로다.'
-          : 'Google AI Studio에서 무료로 받는다. 키는 이 폰 안에만 저장되고 다른 데로 안 나간다.'}</div>
+        <div class="help">${HELP[prov]}</div>
         <div style="display:flex;gap:8px;margin-top:12px">
           <button class="btn line small" data-x="test">연결 확인</button>
           <button class="btn line small" data-x="getkey">${prov === 'claude' ? '키 만드는 곳 열기' : '무료 키 받는 곳 열기'}</button>
@@ -601,13 +620,13 @@ function renderSettings(el) {
         const r = await askAI('Reply with only JSON: {"ok": true, "say": "a short hello"}', [{ role: 'user', text: 'ping' }], { maxTokens: 60 });
         const j = parseJSON(r);
         box.className = 'status ok';
-        box.innerHTML = `<span class="d"></span><span>연결됐다${j && j.say ? ' · "' + esc(String(j.say).slice(0, 40)) + '"' : ''}</span>`;
+        box.innerHTML = `<span class="d"></span><span>연결됐다. 통화해도 된다${j && j.say ? ' · "' + esc(String(j.say).slice(0, 40)) + '"' : ''}</span>`;
       } catch (err) {
         box.className = 'status bad';
-        box.innerHTML = `<span class="d"></span><span>${esc(errText(err))}</span>`;
+        box.innerHTML = `<span class="d"></span><span>${errHtml(err)}</span>`;
       }
     } else if (act === 'getkey') {
-      N.openUrl(prov === 'claude' ? 'https://console.anthropic.com/settings/keys' : 'https://aistudio.google.com/apikey');
+      N.openUrl(KEYURL[prov]);
     } else if (act === 'testring') {
       N.testRing(10, 'random');
       toast('<b>10초 뒤</b>지금 폰을 잠가 봐라', 4000);
@@ -727,10 +746,10 @@ async function startCall(who, mode) {
   const f = FRIENDS[who] || FRIENDS.maya;
   let ai = {};
   try { ai = JSON.parse(N.aiConfig()); } catch (e) {}
-  const hasKey = ai.provider === 'claude' ? ai.hasClaude : ai.hasGemini;
+  const hasKey = ai['has' + ({ gemini: 'Gemini', groq: 'Groq', claude: 'Claude' }[ai.provider] || 'Gemini')];
   if (!hasKey) {
     N.keepAwake(false); N.lockMode(false);
-    openSheet(`<h3>AI 키부터 넣자</h3><p class="lead">친구가 말을 하려면 AI 키가 있어야 한다. Google AI Studio에서 무료로 받아서 설정에 붙여 넣으면 된다.</p><div class="actions"><button class="btn ghost" data-x="c">나중에</button><button class="btn accent" data-x="go">설정 열기</button></div>`, (sh, close) => {
+    openSheet(`<h3>AI 키부터 넣자</h3><p class="lead">친구가 말을 하려면 AI 키가 있어야 한다. Gemini나 Groq에서 무료로 받아서 설정에 붙여 넣으면 된다.</p><div class="actions"><button class="btn ghost" data-x="c">나중에</button><button class="btn accent" data-x="go">설정 열기</button></div>`, (sh, close) => {
       sh.addEventListener('click', (e) => { const x = e.target.closest('[data-x]'); if (!x) return; close(); if (x.dataset.x === 'go') go('settings'); });
     });
     return;
@@ -913,7 +932,8 @@ async function aiTurn() {
   if (call !== me || me.ended) return;
   showTyping(false);
   if (!out) {
-    addNote(errText(err));
+    const ep = errParts(err);
+    addNote(ep.text + (ep.detail ? '\n' + ep.detail : ''));
     setState('idle', '다시 말하거나 키보드로 보내 봐라');
     return;
   }
@@ -1061,7 +1081,7 @@ async function hintSheet() {
         }
       });
     } catch (err) {
-      $('#hints', sh).innerHTML = `<p class="muted">${esc(errText(err))}</p>`;
+      $('#hints', sh).innerHTML = `<p class="muted">${errHtml(err)}</p>`;
     }
   });
 }
@@ -1150,7 +1170,7 @@ async function loadFeedback(rec, body) {
     db.set('slangbook', book);
     if (fbEl && body.isConnected) paintFeedback(body, fb);
   } catch (err) {
-    if (body.isConnected) body.innerHTML = `<div class="note">${esc(errText(err))}</div><button class="btn line small" style="margin-top:12px" data-x="retry">다시 만들기</button>`;
+    if (body.isConnected) body.innerHTML = `<div class="note">${errHtml(err)}</div><button class="btn line small" style="margin-top:12px" data-x="retry">다시 만들기</button>`;
   }
 }
 

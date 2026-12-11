@@ -350,3 +350,5 @@ input[type=range] { width: 100%; accent-color: var(--ink); }
 .memrow .x { width: 32px; height: 32px; border: 0; background: transparent; color: var(--muted); border-radius: 50%; display: grid; place-items: center; flex: none; }
 .memrow .x svg { width: 16px; height: 16px; }
 .memrow .x:active { background: var(--soft); }
+.errdetail { display: block; margin-top: 6px; font-family: var(--mono); font-size: 11.5px; line-height: 1.45; color: var(--muted); word-break: break-all; user-select: text; -webkit-user-select: text; }
+.msg.note { white-space: pre-line; }

@@ -130,32 +130,36 @@ public class Bridge {
     // ---------- AI settings (kept in native storage, never shown back in full) ----------
 
     @JavascriptInterface public String aiConfig() {
-        String p = Store.get(ctx, "provider", "gemini");
+        String p = LlmClient.prov(Store.get(ctx, "provider", "gemini"));
         return obj("provider", p,
                 "hasGemini", !Store.get(ctx, "key_gemini", "").isEmpty(),
+                "hasGroq", !Store.get(ctx, "key_groq", "").isEmpty(),
                 "hasClaude", !Store.get(ctx, "key_claude", "").isEmpty(),
                 "tailGemini", tail(Store.get(ctx, "key_gemini", "")),
+                "tailGroq", tail(Store.get(ctx, "key_groq", "")),
                 "tailClaude", tail(Store.get(ctx, "key_claude", "")),
                 "modelGemini", Store.get(ctx, "model_gemini", ""),
+                "modelGroq", Store.get(ctx, "model_groq", ""),
                 "modelClaude", Store.get(ctx, "model_claude", ""),
                 "defGemini", LlmClient.DEFAULT_GEMINI,
+                "defGroq", LlmClient.DEFAULT_GROQ,
                 "defClaude", LlmClient.DEFAULT_CLAUDE).toString();
     }
 
     static String tail(String k) {
-        return k.length() < 6 ? "" : k.substring(k.length() - 4);
+        return k == null || k.length() < 6 ? "" : k.substring(k.length() - 4);
     }
 
     @JavascriptInterface public void setProvider(String p) {
-        Store.set(ctx, "provider", "claude".equals(p) ? "claude" : "gemini");
+        Store.set(ctx, "provider", LlmClient.prov(p));
     }
 
     @JavascriptInterface public void setKey(String p, String key) {
-        Store.set(ctx, "key_" + ("claude".equals(p) ? "claude" : "gemini"), key == null ? null : key.trim());
+        Store.set(ctx, "key_" + LlmClient.prov(p), LlmClient.cleanKey(key));
     }
 
     @JavascriptInterface public void setModel(String p, String model) {
-        Store.set(ctx, "model_" + ("claude".equals(p) ? "claude" : "gemini"), model == null ? null : model.trim());
+        Store.set(ctx, "model_" + LlmClient.prov(p), model == null ? null : model.trim());
     }
 
     @JavascriptInterface public void llm(String id, String req) {

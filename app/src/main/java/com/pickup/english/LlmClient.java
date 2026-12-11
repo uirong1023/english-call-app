@@ -18,25 +18,47 @@ import java.nio.charset.StandardCharsets;
  * Talks to the conversation model. The API key is typed by the user in the app
  * and kept only in this phone's private storage.
  *
- * Errors are thrown as short codes the web UI turns into Korean messages:
- * NOKEY, BADKEY, QUOTA, CREDIT, MODEL, BLOCKED, BUSY, NETWORK, TIMEOUT, EMPTY, or "HTTP n: message".
+ * Errors are thrown as "CODE|detail": a short code the web UI turns into Korean
+ * (NOKEY, BADKEY, QUOTA, CREDIT, MODEL, BLOCKED, BUSY, NETWORK, TIMEOUT, EMPTY, HTTP)
+ * plus the provider's own message so the user can see what really went wrong.
  */
 final class LlmClient {
     private LlmClient() {}
 
     static final String DEFAULT_GEMINI = "gemini-flash-latest";
     static final String DEFAULT_CLAUDE = "claude-sonnet-5-5";
+    static final String DEFAULT_GROQ = "llama-3.3-70b-versatile";
+    // Tried in order when the chosen Gemini model is missing or has no free quota.
+    static final String[] GEMINI_BACKUPS = {"gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-flash-lite-latest", "gemini-2.0-flash"};
+
+    static String prov(String p) {
+        if ("claude".equals(p)) return "claude";
+        if ("groq".equals(p)) return "groq";
+        return "gemini";
+    }
+
+    /** Pasted keys often carry spaces, line breaks or invisible characters. Keep only printable ASCII. */
+    static String cleanKey(String k) {
+        if (k == null) return null;
+        StringBuilder sb = new StringBuilder();
+        for (char ch : k.toCharArray()) if (ch > 32 && ch < 127) sb.append(ch);
+        return sb.toString();
+    }
+
+    static Exception err(String code, String detail) {
+        return new Exception(detail == null || detail.isEmpty() ? code : code + "|" + clip(detail));
+    }
 
     static String call(Context c, JSONObject req) throws Exception {
-        String provider = Store.get(c, "provider", "gemini");
+        String provider = prov(Store.get(c, "provider", "gemini"));
         String key = Store.get(c, "key_" + provider, "");
         String model = Store.get(c, "model_" + provider, "");
         return call(provider, key, model, req);
     }
 
     static String call(String provider, String key, String model, JSONObject req) throws Exception {
-        if (key == null || key.trim().isEmpty()) throw new Exception("NOKEY");
-        key = key.trim();
+        key = cleanKey(key);
+        if (key == null || key.isEmpty()) throw new Exception("NOKEY");
         String system = req.optString("system", "");
         JSONArray msgs = req.optJSONArray("messages");
         if (msgs == null) msgs = new JSONArray();
@@ -46,8 +68,27 @@ final class LlmClient {
             if (model == null || model.trim().isEmpty()) model = DEFAULT_CLAUDE;
             return claude(key, model.trim(), system, msgs, maxTokens);
         }
-        if (model == null || model.trim().isEmpty()) model = DEFAULT_GEMINI;
-        return gemini(key, model.trim(), system, msgs, json);
+        if ("groq".equals(provider)) {
+            if (model == null || model.trim().isEmpty()) model = DEFAULT_GROQ;
+            return openai("https://api.groq.com/openai/v1/chat/completions", key, model.trim(), system, msgs, json, maxTokens);
+        }
+        boolean custom = model != null && !model.trim().isEmpty();
+        String first = custom ? model.trim() : DEFAULT_GEMINI;
+        Exception last = null;
+        java.util.ArrayList<String> order = new java.util.ArrayList<>();
+        order.add(first);
+        for (String b : GEMINI_BACKUPS) if (!order.contains(b)) order.add(b);
+        for (String m : order) {
+            try {
+                return gemini(key, m, system, msgs, json);
+            } catch (Exception e) {
+                String code = String.valueOf(e.getMessage());
+                // Only move on when this model is missing or has no free quota; a bad key fails everywhere.
+                if (!(code.startsWith("MODEL") || code.startsWith("QUOTA"))) throw e;
+                last = e;
+            }
+        }
+        throw last != null ? last : new Exception("EMPTY");
     }
 
     // ---------- Gemini ----------
@@ -91,8 +132,8 @@ final class LlmClient {
                 JSONArray cands = o.optJSONArray("candidates");
                 if (cands == null || cands.length() == 0) {
                     JSONObject pf = o.optJSONObject("promptFeedback");
-                    if (pf != null && pf.has("blockReason")) throw new Exception("BLOCKED");
-                    throw new Exception("EMPTY");
+                    if (pf != null && pf.has("blockReason")) throw err("BLOCKED", pf.optString("blockReason"));
+                    throw err("EMPTY", "no candidates");
                 }
                 JSONObject cand = cands.getJSONObject(0);
                 String finish = cand.optString("finishReason", "");
@@ -108,8 +149,8 @@ final class LlmClient {
                 }
                 if (sb.length() == 0) {
                     if ("SAFETY".equals(finish) || "PROHIBITED_CONTENT".equals(finish) || "BLOCKLIST".equals(finish))
-                        throw new Exception("BLOCKED");
-                    throw new Exception("EMPTY");
+                        throw err("BLOCKED", finish);
+                    throw err("EMPTY", "finishReason " + finish);
                 }
                 return sb.toString();
             }
@@ -118,7 +159,7 @@ final class LlmClient {
                 thinkingOff = false; // this model can't switch thinking off; ask again without that setting
                 continue;
             }
-            throw new Exception(mapGemini(r.code, msg));
+            throw err(mapGemini(r.code, msg), model + ": " + msg);
         }
         throw new Exception("EMPTY");
     }
@@ -131,11 +172,12 @@ final class LlmClient {
     static String mapGemini(int code, String msg) {
         String low = msg.toLowerCase();
         if (code == 400 && (low.contains("api key") || low.contains("api_key"))) return "BADKEY";
+        if (low.contains("location") || low.contains("region") || low.contains("country")) return "REGION";
         if (code == 401 || code == 403) return "BADKEY";
         if (code == 404) return "MODEL";
         if (code == 429) return "QUOTA";
         if (code >= 500) return "BUSY";
-        return "HTTP " + code + ": " + clip(msg);
+        return "HTTP " + code;
     }
 
     // ---------- Claude ----------
@@ -176,7 +218,7 @@ final class LlmClient {
             Resp r = post("https://api.anthropic.com/v1/messages", headers, body.toString());
             if (r.code == 200) {
                 JSONObject o = new JSONObject(r.body);
-                if ("refusal".equals(o.optString("stop_reason"))) throw new Exception("BLOCKED");
+                if ("refusal".equals(o.optString("stop_reason"))) throw err("BLOCKED", "refusal");
                 JSONArray content = o.optJSONArray("content");
                 StringBuilder sb = new StringBuilder();
                 if (content != null) {
@@ -198,12 +240,57 @@ final class LlmClient {
                 useEffort = false;
                 continue;
             }
-            if (r.code == 401 || r.code == 403) throw new Exception("BADKEY");
-            if (r.code == 404) throw new Exception("MODEL");
-            if (r.code == 429) throw new Exception("QUOTA");
-            if (r.code == 400 && low.contains("credit")) throw new Exception("CREDIT");
-            if (r.code >= 500) throw new Exception("BUSY");
-            throw new Exception("HTTP " + r.code + ": " + clip(msg));
+            throw err(mapCommon(r.code, low), msg);
+        }
+        throw new Exception("EMPTY");
+    }
+
+    static String mapCommon(int code, String low) {
+        if (code == 401 || code == 403) return low.contains("region") || low.contains("country") || low.contains("location") ? "REGION" : "BADKEY";
+        if (code == 404) return "MODEL";
+        if (code == 429) return "QUOTA";
+        if (code == 400 && low.contains("credit")) return "CREDIT";
+        if (code == 402) return "CREDIT";
+        if (code >= 500) return "BUSY";
+        return "HTTP " + code;
+    }
+
+    // ---------- OpenAI-style (Groq) ----------
+
+    static String openai(String url, String key, String model, String system, JSONArray msgs, boolean json, int maxTokens) throws Exception {
+        JSONArray messages = new JSONArray();
+        if (!system.isEmpty()) messages.put(new JSONObject().put("role", "system").put("content", system));
+        for (int i = 0; i < msgs.length(); i++) {
+            JSONObject m = msgs.getJSONObject(i);
+            String role = "assistant".equals(m.optString("role")) ? "assistant" : "user";
+            messages.put(new JSONObject().put("role", role).put("content", m.optString("text", "")));
+        }
+        boolean jsonMode = json;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            JSONObject body = new JSONObject();
+            body.put("model", model);
+            body.put("messages", messages);
+            body.put("temperature", 0.9);
+            body.put("max_tokens", Math.max(800, maxTokens * 2));
+            if (jsonMode) body.put("response_format", new JSONObject().put("type", "json_object"));
+            Resp r = post(url, new String[][]{{"authorization", "Bearer " + key}}, body.toString());
+            if (r.code == 200) {
+                JSONObject o = new JSONObject(r.body);
+                JSONArray ch = o.optJSONArray("choices");
+                if (ch == null || ch.length() == 0) throw err("EMPTY", "no choices");
+                JSONObject msg = ch.getJSONObject(0).optJSONObject("message");
+                String text = msg == null ? "" : msg.optString("content", "");
+                if (text.isEmpty()) throw err("EMPTY", ch.getJSONObject(0).optString("finish_reason"));
+                return text;
+            }
+            String msg = errMsg(r.body);
+            String low = msg.toLowerCase();
+            // JSON mode can fail when the model's reply doesn't parse; ask again without it and parse ourselves.
+            if (r.code == 400 && jsonMode && (low.contains("json") || low.contains("response_format"))) {
+                jsonMode = false;
+                continue;
+            }
+            throw err(mapCommon(r.code, low), model + ": " + msg);
         }
         throw new Exception("EMPTY");
     }
@@ -236,11 +323,11 @@ final class LlmClient {
             r.body = is == null ? "" : readAll(is);
             return r;
         } catch (UnknownHostException e) {
-            throw new Exception("NETWORK");
+            throw err("NETWORK", "can't reach " + e.getMessage());
         } catch (SocketTimeoutException e) {
             throw new Exception("TIMEOUT");
         } catch (java.io.IOException e) {
-            throw new Exception("NETWORK");
+            throw err("NETWORK", e.getClass().getSimpleName() + ": " + e.getMessage());
         } finally {
             if (h != null) h.disconnect();
         }
@@ -266,6 +353,8 @@ final class LlmClient {
     }
 
     static String clip(String s) {
-        return s.length() > 160 ? s.substring(0, 160) : s;
+        if (s == null) return "";
+        s = s.replace('|', '/').replace('\n', ' ');
+        return s.length() > 220 ? s.substring(0, 220) : s;
     }
 }
