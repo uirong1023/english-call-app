@@ -120,6 +120,8 @@ function toast(html, ms = 2600) {
 }
 
 const ERR = {
+  NOMODEL: '대화 모델을 아직 안 받았다. 설정에서 받아 줘라.',
+  LOCALFAIL: '폰 안의 AI가 답을 못 만들었다. 한 번 더 해 보고, 계속 안 되면 다른 앱을 좀 꺼 봐라.',
   NOKEY: 'AI 키가 아직 없다. 설정에서 넣어 줘라.',
   BADKEY: 'AI 키가 맞지 않다. 설정에서 다시 확인해 봐라.',
   QUOTA: '무료 사용량을 잠깐 다 썼다. 1분쯤 뒤에 다시 해 봐라.',
@@ -139,7 +141,7 @@ function errParts(e) {
   const code = (i < 0 ? m : m.slice(0, i)).trim();
   const detail = i < 0 ? '' : m.slice(i + 1).trim();
   const key = code.startsWith('HTTP') ? 'HTTP' : code;
-  if (key === 'QUOTA' && /limit:\s*0\b/.test(detail)) return { text: '이 키는 무료 사용량이 0으로 막혀 있다. 설정에서 Groq로 바꿔서 써 봐라.', detail };
+  if (key === 'QUOTA' && /limit:\s*0\b/.test(detail)) return { text: '이 키로는 쓸 수 있는 양이 없다. 설정에서 폰 안의 AI로 돌려 놔라.', detail };
   return { text: ERR[key] || ('문제가 생겼다: ' + m.slice(0, 160)), detail: ERR[key] ? (key === 'HTTP' && !detail ? code : detail) : '' };
 }
 function errText(e) { return errParts(e).text; }
@@ -157,8 +159,101 @@ function parseJSON(text) {
   return null;
 }
 async function askAI(system, messages, opts = {}) {
-  const raw = await nAsync('llm', JSON.stringify({ system, messages, json: true, maxTokens: opts.maxTokens || 600 }));
+  const raw = await nAsync('llm', JSON.stringify({ system, messages, json: opts.json !== false, chat: !!opts.chat, maxTokens: opts.maxTokens || 600 }));
   return raw;
+}
+function aiCfg() { try { return JSON.parse(N.aiConfig()); } catch (e) { return {}; } }
+function isLocal() { return (aiCfg().provider || 'local') === 'local'; }
+
+/* ---------- the on-phone model ---------- */
+let MODEL = { state: 'none' };
+let modelPoll = null;
+function readModel() {
+  try { MODEL = JSON.parse(N.modelInfo()); } catch (e) { MODEL = { state: 'none' }; }
+  return MODEL;
+}
+function gb(bytes) { return (bytes / 1e9).toFixed(bytes >= 1e10 ? 0 : 1) + 'GB'; }
+function mb(bytes) { return Math.round(bytes / 1e6) + 'MB'; }
+function sizeText(bytes) { return bytes >= 1e9 ? gb(bytes) : mb(bytes); }
+function modelBlock() {
+  const m = MODEL;
+  const est = m.estimate || 1.6e9;
+  if (m.state === 'ready') {
+    return `<div class="mstate ok"><span class="d"></span><span>받아 놨다 · ${esc(m.name || '')} · ${sizeText(m.total || est)}</span></div>`;
+  }
+  if (m.state === 'downloading') {
+    const pct = m.total ? Math.min(100, Math.floor((m.got / m.total) * 100)) : 0;
+    return `<div class="mprog"><div class="mbar"><i style="transform:scaleX(${(pct / 100).toFixed(3)})"></i></div>
+      <div class="mnums"><span class="mono">${m.total ? sizeText(m.got) + ' / ' + sizeText(m.total) : '준비하는 중'}</span><span class="mono">${m.total ? pct + '%' : ''}</span></div></div>`;
+  }
+  if (m.state === 'error') {
+    return `<div class="mstate bad"><span class="d"></span><span>받다가 멈췄다. 다시 누르면 받은 데서부터 이어 받는다.</span></div><span class="errdetail">${esc(m.msg || '')}</span>`;
+  }
+  return `<div class="mstate"><span class="d"></span><span>아직 안 받았다 · 약 ${sizeText(est)}</span></div>`;
+}
+function modelButtons() {
+  const m = MODEL;
+  if (m.state === 'downloading') return '<button class="btn line small" data-m="cancel">멈추기</button>';
+  if (m.state === 'ready') return '<button class="btn line small" data-m="delete">모델 지우기</button>';
+  return `<button class="btn accent small" data-m="get">${m.state === 'error' ? '이어 받기' : '모델 받기'}</button>`;
+}
+function paintModel() {
+  $$('[data-model-block]').forEach((b) => { b.innerHTML = b.hasAttribute('data-quiet-none') && MODEL.state === 'none' ? '' : modelBlock(); });
+  $$('[data-model-btns]').forEach((b) => { b.innerHTML = modelButtons(); });
+  $$('[data-model-hide-ready]').forEach((b) => { b.hidden = MODEL.state === 'ready'; });
+  if (MODEL.state === 'downloading') {
+    N.keepAwake(true);
+    if (!modelPoll) modelPoll = setInterval(() => { readModel(); paintModel(); }, 1500);
+  } else if (modelPoll) {
+    clearInterval(modelPoll);
+    modelPoll = null;
+    if (!call && !ringing) N.keepAwake(false);
+  }
+}
+on('model', (d) => {
+  const was = MODEL.state;
+  MODEL = d || { state: 'none' };
+  paintModel();
+  if (was === 'downloading' && MODEL.state === 'ready') {
+    toast('<b>다 받았다</b>이제 친구한테 전화 걸어 봐라', 3500);
+    if (tab === 'home' && !call && !ringing && !fbEl) render();
+  }
+});
+function modelAction(act, confirmEl) {
+  if (act === 'get') {
+    const free = MODEL.free || 0;
+    const need = (MODEL.estimate || 1.6e9) + 3e8;
+    if (free && free < need) { toast(`폰 저장 공간이 모자란다. ${sizeText(need)}쯤 비워 줘라`, 4000); return; }
+    MODEL = Object.assign({}, MODEL, { state: 'downloading', got: 0, total: 0 });
+    paintModel();
+    N.modelDownload();
+  } else if (act === 'cancel') {
+    N.modelCancel();
+  } else if (act === 'delete') {
+    if (confirmEl && confirmEl.dataset.sure !== '1') {
+      confirmEl.dataset.sure = '1';
+      confirmEl.textContent = '한 번 더 누르면 지운다';
+      setTimeout(() => { if (confirmEl.isConnected) { confirmEl.dataset.sure = ''; confirmEl.textContent = '모델 지우기'; } }, 3000);
+      return;
+    }
+    N.modelDelete();
+  }
+}
+function modelSheet(after) {
+  readModel();
+  openSheet(`<h3>친구 목소리 뒤에 있을 AI 받기</h3>
+    <p class="lead">대화는 이 폰 안에서 돌아가는 AI가 한다. 처음 한 번만 받아 두면 키도 계정도 필요 없고, 통화할 때 인터넷도 안 쓴다.</p>
+    <div class="field" style="margin:18px 0 4px"><div data-model-block>${modelBlock()}</div></div>
+    <p class="help">와이파이에서 받아라. 받는 동안은 앱을 켜 둬라. 중간에 끊겨도 다시 누르면 이어 받는다.</p>
+    <div class="actions"><button class="btn ghost" data-x="later">나중에</button><span data-model-btns>${modelButtons()}</span></div>`, (sh, close) => {
+    paintModel();
+    const off = on('model', () => { if (MODEL.state === 'ready') { setTimeout(() => { if (sh.isConnected) { close(); if (after) after(); } }, 900); } });
+    sh.addEventListener('click', (e) => {
+      const m = e.target.closest('[data-m]');
+      if (m) { modelAction(m.dataset.m, m); return; }
+      if (e.target.closest('[data-x="later"]')) { off(); close(); }
+    });
+  });
 }
 
 /* ---------- data ---------- */
@@ -295,6 +390,7 @@ function renderHome(el) {
     <div class="top"><div class="wordmark">pickup<i></i></div><div class="date">${now.getMonth() + 1}월 ${now.getDate()}일 ${DAYS[now.getDay()]}요일</div></div>
     <h1 class="title">${S.nick ? esc(S.nick) + ', ' : ''}오늘도 한 통<br>받아 보자</h1>
     ${missed.length ? `<div class="missed">${ICON.missed.replace('<svg', '<svg width="20" height="20" style="color:var(--accent)"')}<div class="t"><b>부재중 ${missed.length}통</b> · ${esc(whoName(missed[0].who))} ${clock(missed[0].at)}</div><button class="btn accent small" data-call="${missed[0].who}" data-seen="1">다시 걸기</button></div>` : ''}
+    ${isLocal() && readModel().state !== 'ready' ? `<div class="card setup" data-model-hide-ready><div class="label">처음 한 번만</div><p class="big">친구랑 대화할 AI를 받아 두자</p><p>이 폰 안에서 돌아가는 AI라서 키도 계정도 필요 없다. 약 ${sizeText(MODEL.estimate || 1.6e9)}, 와이파이에서 받아라.</p><div data-model-block data-quiet-none>${MODEL.state === 'none' ? '' : modelBlock()}</div><div style="margin-top:14px"><span data-model-btns>${modelButtons()}</span></div></div>` : ''}
     ${nextHtml}
     <div class="sec-head"><h2 class="sec">친구</h2><button class="link" data-call="random">아무나 걸기</button></div>
     <div class="list">
@@ -315,6 +411,8 @@ function renderHome(el) {
   `;
 
   el.addEventListener('click', (e) => {
+    const mbtn = e.target.closest('[data-m]');
+    if (mbtn) { modelAction(mbtn.dataset.m, mbtn); return; }
     const c = e.target.closest('[data-call]');
     if (c) {
       if (c.dataset.seen) markMissedSeen();
@@ -514,21 +612,16 @@ function renderPerms(box) {
 }
 
 function renderSettings(el) {
-  let ai = {};
-  try { ai = JSON.parse(N.aiConfig()); } catch (e) {}
-  const prov = ai.provider || 'gemini';
-  const P = { gemini: 'Gemini', groq: 'Groq', claude: 'Claude' }[prov] || 'Gemini';
+  const ai = aiCfg();
+  const prov = ai.provider || 'local';
+  const hosted = prov === 'local' ? (S.keyProv || 'gemini') : prov;
+  const P = { gemini: 'Gemini', groq: 'Groq', claude: 'Claude' }[hosted] || 'Gemini';
   const has = ai['has' + P];
   const tail = ai['tail' + P];
   const model = ai['model' + P];
   const def = ai['def' + P];
   const PH = { gemini: 'AIza로 시작', groq: 'gsk_로 시작', claude: 'sk-ant-로 시작' };
-  const HELP = {
-    gemini: 'Google AI Studio에서 무료로 받는다. 키는 이 폰 안에만 저장되고 다른 데로 안 나간다.',
-    groq: 'Groq 사이트에서 가입하면 무료 키를 준다. 카드 등록 없이 하루에 꽤 많이 쓸 수 있다. 키는 이 폰 안에만 저장된다.',
-    claude: 'Claude 키는 console.anthropic.com에서 만들고, 쓴 만큼 돈이 나간다. Claude 앱 구독(Pro)과는 따로다.'
-  };
-  const KEYURL = { gemini: 'https://aistudio.google.com/apikey', groq: 'https://console.groq.com/keys', claude: 'https://console.anthropic.com/settings/keys' };
+  readModel();
   let info = {};
   try { info = JSON.parse(N.info()); } catch (e) {}
   const segBtn = (k, v, label) => `<button data-set="${k}" data-v="${v}" aria-pressed="${String(S[k]) === String(v)}">${label}</button>`;
@@ -536,26 +629,32 @@ function renderSettings(el) {
   el.innerHTML = `
     <div class="top"><div class="wordmark">설정</div></div>
 
-    <div class="group"><h3>AI 연결</h3>
+    <div class="group"><h3>대화 AI</h3>
       <div class="field">
-        <div class="seg"><button data-prov="gemini" aria-pressed="${prov === 'gemini'}">Gemini</button><button data-prov="groq" aria-pressed="${prov === 'groq'}">Groq</button><button data-prov="claude" aria-pressed="${prov === 'claude'}">Claude</button></div>
-        <div class="help">Gemini와 Groq는 무료, Claude는 유료다. 하나가 안 되면 다른 걸로 바꿔 봐라.</div>
+        <span class="lbl">폰 안의 AI ${prov === 'local' ? '<span class="pill">사용 중</span>' : ''}</span>
+        <div data-model-block>${modelBlock()}</div>
+        <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap"><span data-model-btns>${modelButtons()}</span>${prov !== 'local' ? '<button class="btn line small" data-prov="local">이걸로 대화하기</button>' : ''}</div>
+        <div class="help">이 폰 안에서 돌아가서 키도 계정도 필요 없고, 통화 내용이 폰 밖으로 안 나간다. 대신 큰 AI보다 말이 단순하고 가끔 엉뚱한 소리를 한다.</div>
       </div>
-      <div class="field">
-        <label for="key">API 키</label>
-        <div class="keyrow"><input id="key" class="input mono" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="${has ? '저장됨 · 끝자리 ' + esc(tail) : PH[prov]}"><button class="btn small" data-x="savekey">저장</button></div>
-        <div class="status ${has ? 'ok' : ''}" id="aistatus"><span class="d"></span><span>${has ? '키가 저장돼 있다' : '아직 키가 없다'}</span></div>
-        <div class="help">${HELP[prov]}</div>
-        <div style="display:flex;gap:8px;margin-top:12px">
-          <button class="btn line small" data-x="test">연결 확인</button>
-          <button class="btn line small" data-x="getkey">${prov === 'claude' ? '키 만드는 곳 열기' : '무료 키 받는 곳 열기'}</button>
+      <details class="more" ${prov !== 'local' ? 'open' : ''}>
+        <summary>내 API 키로 쓰기 (선택)</summary>
+        <div class="field">
+          <div class="seg"><button data-prov="gemini" aria-pressed="${prov === 'gemini'}">Gemini</button><button data-prov="groq" aria-pressed="${prov === 'groq'}">Groq</button><button data-prov="claude" aria-pressed="${prov === 'claude'}">Claude</button></div>
+          <div class="help">이미 가진 키가 있을 때만 쓰는 칸이다. 여기서 고르면 폰 안의 AI 대신 그쪽으로 대화한다. 안 써도 된다.</div>
         </div>
-      </div>
-      <div class="field">
-        <label for="model">모델 이름</label>
-        <input id="model" class="input mono" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(model || '')}" placeholder="${esc(def || '')}">
-        <div class="help">비워 두면 기본값(${esc(def || '')})을 쓴다.</div>
-      </div>
+        <div class="field">
+          <label for="key">${P} API 키</label>
+          <div class="keyrow"><input id="key" class="input mono" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="${has ? '저장됨 · 끝자리 ' + esc(tail) : PH[hosted]}"><button class="btn small" data-x="savekey">저장</button></div>
+          <div class="status ${has ? 'ok' : ''}" id="aistatus"><span class="d"></span><span>${has ? '키가 저장돼 있다' : '키 없음'}</span></div>
+          <div class="help">키는 이 폰 안에만 저장된다.</div>
+          ${prov !== 'local' ? '<div style="display:flex;gap:8px;margin-top:12px"><button class="btn line small" data-x="test">연결 확인</button></div>' : ''}
+        </div>
+        <div class="field">
+          <label for="model">모델 이름</label>
+          <input id="model" class="input mono" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(model || '')}" placeholder="${esc(def || '')}">
+          <div class="help">비워 두면 기본값(${esc(def || '')})을 쓴다.</div>
+        </div>
+      </details>
     </div>
 
     <div class="group"><h3>통화</h3>
@@ -593,7 +692,15 @@ function renderSettings(el) {
 
   el.addEventListener('click', async (e) => {
     const pv = e.target.closest('[data-prov]');
-    if (pv) { N.setProvider(pv.dataset.prov); render(); return; }
+    if (pv) {
+      const p = pv.dataset.prov;
+      if (p !== 'local') { S.keyProv = p; saveSettings(); }
+      N.setProvider(p);
+      render();
+      return;
+    }
+    const mb = e.target.closest('[data-m]');
+    if (mb) { modelAction(mb.dataset.m, mb); return; }
     const st = e.target.closest('[data-set]');
     if (st) {
       const k = st.dataset.set;
@@ -608,7 +715,7 @@ function renderSettings(el) {
     if (act === 'savekey') {
       const v = $('#key', el).value.trim();
       if (!v) { toast('키를 붙여 넣어라'); return; }
-      N.setKey(prov, v);
+      N.setKey(hosted, v);
       $('#key', el).value = '';
       toast('<b>저장</b>키를 넣었다. 연결 확인도 눌러 봐라');
       render();
@@ -625,8 +732,6 @@ function renderSettings(el) {
         box.className = 'status bad';
         box.innerHTML = `<span class="d"></span><span>${errHtml(err)}</span>`;
       }
-    } else if (act === 'getkey') {
-      N.openUrl(KEYURL[prov]);
     } else if (act === 'testring') {
       N.testRing(10, 'random');
       toast('<b>10초 뒤</b>지금 폰을 잠가 봐라', 4000);
@@ -636,7 +741,7 @@ function renderSettings(el) {
       memorySheet();
     }
   });
-  $('#model', el).addEventListener('change', (e) => { N.setModel(prov, e.target.value.trim()); toast('모델 이름을 바꿨다'); });
+  $('#model', el).addEventListener('change', (e) => { N.setModel(hosted, e.target.value.trim()); toast('모델 이름을 바꿨다'); });
   $('#nick', el).addEventListener('change', (e) => { S.nick = e.target.value.trim().slice(0, 20); saveSettings(); });
   $('#rate', el).addEventListener('input', (e) => { S.rate = +e.target.value; $('#ratev', el).textContent = S.rate.toFixed(2) + '×'; });
   $('#rate', el).addEventListener('change', () => saveSettings());
@@ -701,6 +806,7 @@ function showIncoming(who, at, fromNative) {
     <div class="hint">${esc(f.ko)}</div>`;
   document.body.appendChild(el);
   N.bars(f.ink !== '#ffffff');
+  N.llmWarm();
   N.ring(true);
   N.keepAwake(true);
   const timeout = setTimeout(() => finish('missed'), Math.max(5000, 45000 - (Date.now() - (at || Date.now()))));
@@ -744,16 +850,22 @@ function pickSeed(f) {
 async function startCall(who, mode) {
   if (call) return;
   const f = FRIENDS[who] || FRIENDS.maya;
-  let ai = {};
-  try { ai = JSON.parse(N.aiConfig()); } catch (e) {}
-  const hasKey = ai['has' + ({ gemini: 'Gemini', groq: 'Groq', claude: 'Claude' }[ai.provider] || 'Gemini')];
+  const ai = aiCfg();
+  const local = (ai.provider || 'local') === 'local';
+  if (local && readModel().state !== 'ready') {
+    N.keepAwake(false); N.lockMode(false);
+    modelSheet();
+    return;
+  }
+  const hasKey = local || ai['has' + ({ gemini: 'Gemini', groq: 'Groq', claude: 'Claude' }[ai.provider] || 'Gemini')];
   if (!hasKey) {
     N.keepAwake(false); N.lockMode(false);
-    openSheet(`<h3>AI 키부터 넣자</h3><p class="lead">친구가 말을 하려면 AI 키가 있어야 한다. Gemini나 Groq에서 무료로 받아서 설정에 붙여 넣으면 된다.</p><div class="actions"><button class="btn ghost" data-x="c">나중에</button><button class="btn accent" data-x="go">설정 열기</button></div>`, (sh, close) => {
+    openSheet(`<h3>API 키가 없다</h3><p class="lead">설정에서 다른 AI를 골라 놨는데 키가 없다. 설정에서 키를 넣거나 폰 안의 AI로 돌려 놔라.</p><div class="actions"><button class="btn ghost" data-x="c">나중에</button><button class="btn accent" data-x="go">설정 열기</button></div>`, (sh, close) => {
       sh.addEventListener('click', (e) => { const x = e.target.closest('[data-x]'); if (!x) return; close(); if (x.dataset.x === 'go') go('settings'); });
     });
     return;
   }
+  if (local) N.llmWarm();
 
   let perms = {};
   try { perms = JSON.parse(N.perms()); } catch (e) {}
@@ -767,7 +879,8 @@ async function startCall(who, mode) {
   const seed = pickSeed(f);
   call = {
     id: 'c' + Date.now(), who, f, mode, at: Date.now(), started: 0,
-    system: personaPrompt(f, { nick: S.nick, mode, seed, memory, minutes: S.minutes, level: S.level, slang: S.slang }),
+    local,
+    system: (local ? localPersonaPrompt : personaPrompt)(f, { nick: S.nick, mode, seed, memory, minutes: S.minutes, level: S.level, slang: S.slang }),
     msgs: [], lines: [], slang: [], state: 'idle', voice, captions: S.captions,
     limit: S.minutes * 60, wrapSent: false, endPending: false, ended: false, retries: 0,
     ttsId: null, offs: []
@@ -785,7 +898,8 @@ async function startCall(who, mode) {
 
   const opener = mode === 'incoming'
     ? '[The call just connected. You called them. Say hi and get the conversation going.]'
-    : '[They just called you and you picked up. Answer like a friend picking up the phone.]';
+    : local ? '[They just called you. Pick up like a friend: say hi and ask what is up.]'
+      : '[They just called you and you picked up. Answer like a friend picking up the phone.]';
   call.msgs.push({ role: 'user', text: opener });
   aiTurn();
 }
@@ -868,10 +982,10 @@ function scrollFeed() { const f = feedEl(); f.scrollTop = f.scrollHeight; }
 
 function highlight(text, slang) {
   let html = esc(text);
-  const terms = (slang || []).filter((s) => s && s.term).sort((a, b) => b.term.length - a.term.length);
+  const terms = (slang || []).filter((s) => s && s.term).map((s) => Object.assign({}, s, { w: s.hit || s.term })).sort((a, b) => b.w.length - a.w.length);
   const done = new Set();
   for (const s of terms) {
-    const t = esc(s.term);
+    const t = esc(s.w);
     if (done.has(t.toLowerCase())) continue;
     const re = new RegExp('(^|[^\\w])(' + t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')(?![\\w])', 'i');
     if (re.test(html)) {
@@ -909,6 +1023,25 @@ function showTyping(on) {
   } else if (!on && ex) ex.remove();
 }
 
+function cleanLocal(raw, f) {
+  let t = String(raw || '');
+  const bye = /\[\s*bye\s*\]/i.test(t);
+  t = t.replace(/\[[^\]]*\]/g, ' ').replace(/\*[^*]{0,60}\*/g, ' ').replace(/\([^)]{0,40}\)/g, ' ');
+  t = t.replace(new RegExp('^\\s*(?:' + f.name + '|me|you)\\s*:\\s*', 'i'), '');
+  t = t.split(/\n\s*(?:Student|Me|You|User|[A-Z][a-z]+)\s*:/)[0];
+  t = t.replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '').replace(/^["'\s]+|["'\s]+$/g, '').replace(/\s+/g, ' ').trim();
+  // keep it phone-length
+  const parts = t.match(/[^.!?]+[.!?]*/g) || [t];
+  if (parts.length > 4) t = parts.slice(0, 4).join('').trim();
+  return { say: t, end: bye || /\b(?:bye|see you|talk (?:to you )?later|catch you later|later!)\b[^?]*$/i.test(t) && call && call.wrapSent };
+}
+
+function sentenceWith(text, words) {
+  const parts = String(text).match(/[^.!?]+[.!?]*/g) || [text];
+  const hit = parts.find((p) => p.toLowerCase().includes(String(words).toLowerCase()));
+  return (hit || text).trim();
+}
+
 async function aiTurn() {
   if (!call || call.ended) return;
   const me = call;
@@ -916,6 +1049,15 @@ async function aiTurn() {
   showTyping(true);
   let out = null, err = null;
   for (let attempt = 0; attempt < 2 && !out; attempt++) {
+    if (me.local) {
+      try {
+        const raw = await askAI(me.system, me.msgs, { chat: true, json: false, maxTokens: 200 });
+        const c = cleanLocal(raw, me.f);
+        if (c.say) out = { say: c.say, end: c.end, slang: findExpr(c.say) };
+        else err = new Error('EMPTY');
+      } catch (e) { err = e; }
+      continue;
+    }
     try {
       const raw = await askAI(me.system, me.msgs.slice(-30), { maxTokens: 400 });
       out = parseJSON(raw);
@@ -938,10 +1080,10 @@ async function aiTurn() {
     return;
   }
   const say = String(out.say).replace(/\s+/g, ' ').trim();
-  const slang = Array.isArray(out.slang) ? out.slang.filter((s) => s && s.term && say.toLowerCase().includes(String(s.term).toLowerCase())) : [];
+  const slang = Array.isArray(out.slang) ? out.slang.filter((s) => s && s.term && say.toLowerCase().includes(String(s.hit || s.term).toLowerCase())) : [];
   me.msgs.push({ role: 'assistant', text: say });
   addLine(false, say, slang);
-  for (const s of slang) if (!me.slang.some((x) => x.term.toLowerCase() === s.term.toLowerCase())) me.slang.push({ term: s.term, ko: s.ko || '' });
+  for (const s of slang) if (!me.slang.some((x) => x.term.toLowerCase() === s.term.toLowerCase())) me.slang.push({ term: s.term, ko: s.ko || '', when: s.when || '', ex: s.hit ? sentenceWith(say, s.hit) : '' });
   if (out.end === true) me.endPending = true;
   setState('speaking');
   me.ttsId = N.speak(say, me.who, S.rate);
@@ -1023,7 +1165,7 @@ function userSaid(text) {
     call.wrapSent = true;
     msg += '\n[Time is almost up. Start wrapping up naturally now and say goodbye within your next one or two turns.]';
   } else if (call.wrapSent && elapsed >= call.limit + 30) {
-    msg += '\n[Out of time. Say a quick, warm goodbye now and set end to true.]';
+    msg += call.local ? '\n[Out of time. Say a quick, warm goodbye now and end with [bye].]' : '\n[Out of time. Say a quick, warm goodbye now and set end to true.]';
   }
   call.msgs.push({ role: 'user', text: msg });
   aiTurn();
@@ -1064,9 +1206,16 @@ async function hintSheet() {
   const recent = me.lines.slice(-8).map((l) => `${l.me ? 'Student' : me.f.name}: ${l.t}`).join('\n') || `${me.f.name} just picked up.`;
   openSheet(`<h3>이렇게 말해 봐라</h3><p class="lead">하나 골라서 소리 내서 말하면 된다.</p><div id="hints"><div class="sk" style="width:80%"></div><div class="sk" style="width:55%"></div><div class="sk" style="width:70%;margin-top:26px"></div><div class="sk" style="width:45%"></div></div>`, async (sh, close) => {
     try {
-      const raw = await askAI(hintPrompt(me.f, { level: S.level }), [{ role: 'user', text: recent }], { maxTokens: 300 });
-      const j = parseJSON(raw);
-      const opts = (j && j.options) || [];
+      let opts;
+      if (me.local) {
+        const raw = await askAI(localHintPrompt(me.f, { level: S.level }), [{ role: 'user', text: recent }], { json: false, maxTokens: 160 });
+        opts = String(raw || '').split('\n').map((l) => l.replace(/^\s*(?:\d+[.)]|[-*])\s*/, '').trim()).filter((l) => l.includes('|'))
+          .map((l) => { const [en, ko] = l.split('|'); return { en: en.replace(/^["']|["']$/g, '').trim(), ko: (ko || '').trim() }; }).filter((o) => o.en);
+      } else {
+        const raw = await askAI(hintPrompt(me.f, { level: S.level }), [{ role: 'user', text: recent }], { maxTokens: 300 });
+        const j = parseJSON(raw);
+        opts = (j && j.options) || [];
+      }
       if (!opts.length) throw new Error('EMPTY');
       $('#hints', sh).innerHTML = opts.slice(0, 3).map((o, i) => `<div class="phrase" style="flex-direction:column;align-items:flex-start;gap:2px"><div class="en" style="font-size:18px">${esc(o.en)}</div><div class="ko" style="text-align:left">${esc(o.ko)}</div><button class="btn line small" style="margin-top:8px" data-say="${i}">이걸로 보내기</button></div>`).join('');
       sh.addEventListener('click', (e) => {
@@ -1099,7 +1248,7 @@ function hangUp(by) {
   closeSheet();
   document.body.classList.remove('oncall');
   const dur = me.started ? (Date.now() - me.started) / 1000 : 0;
-  const rec = { id: me.id, who: me.who, at: me.at, dur, status: 'done', mode: me.mode, lines: me.lines, slang: me.slang, fb: null, topic: '' };
+  const rec = { id: me.id, who: me.who, at: me.at, dur, status: 'done', mode: me.mode, lines: me.lines, slang: me.slang, fb: null, topic: '', local: !!me.local };
   addCall(rec);
   addToSlangbook(me.slang, me.who);
   me.el.remove();
@@ -1155,6 +1304,7 @@ async function loadFeedback(rec, body) {
     '\n\n---\nWhat the friends already remember (friend ids: ' + FRIEND_IDS.join(', ') + '; this call was with ' + f.id + '):\n' +
     JSON.stringify({ facts: mem.facts.map((x) => x.t), threads: mem.threads.map((x) => ({ t: x.t, who: x.who })) });
   try {
+    if (rec.local || isLocal()) { await loadLocalFeedback(rec, body, f); return; }
     const raw = await askAI(feedbackPrompt(f, { level: S.level }), [{ role: 'user', text: transcript }], { maxTokens: 1500 });
     const fb = parseJSON(raw);
     if (!fb || !fb.note) throw new Error('EMPTY');
@@ -1172,6 +1322,77 @@ async function loadFeedback(rec, body) {
   } catch (err) {
     if (body.isConnected) body.innerHTML = `<div class="note">${errHtml(err)}</div><button class="btn line small" style="margin-top:12px" data-x="retry">다시 만들기</button>`;
   }
+}
+
+/* Feedback for the on-phone model: small, separate asks it can handle, plus what the app works out itself. */
+function localNote(rec, f, fixes) {
+  const mine = rec.lines.filter((l) => l.me);
+  const words = mine.reduce((n, l) => n + l.t.split(/\s+/).filter(Boolean).length, 0);
+  const avg = mine.length ? words / mine.length : 0;
+  const asked = mine.filter((l) => /\?\s*$|^(?:what|how|why|when|where|who|do|did|are|is|can|have)\b/i.test(l.t)).length;
+  const out = [];
+  out.push(`${fmtDur(rec.dur)} 동안 ${mine.length}번 말했다.`);
+  if (avg >= 8) out.push('한 번 말할 때 길게 잘 이어 갔다.');
+  else if (avg >= 4) out.push('대답은 잘 했다. 다음엔 이유나 예시를 한 문장씩 붙여 봐라.');
+  else out.push('대답이 좀 짧았다. "because ~"나 "like, ~"로 한 문장만 더 붙여 봐라.');
+  if (asked === 0) out.push(`${f.name}한테 되묻는 질문이 없었다. "What about you?" 한마디만 해도 대화가 훨씬 살아난다.`);
+  else out.push(`${f.name}한테 ${asked}번 되물었다. 진짜 대화처럼 주고받았다.`);
+  if (fixes.length) out.push('아래 고친 문장은 소리 내서 한 번씩 따라 해 봐라.');
+  return out.join(' ');
+}
+function parseFixes(raw, rec) {
+  const said = rec.lines.filter((l) => l.me).map((l) => l.t);
+  return String(raw || '').split('\n').map((l) => l.trim()).filter((l) => l.includes('=>')).map((l) => {
+    const [a, b] = l.split('=>');
+    return { said: a.replace(/^\s*(?:\d+[.)]|[-*])\s*/, '').replace(/^["']|["']$/g, '').trim(), better: (b || '').replace(/^["']|["']$/g, '').trim() };
+  }).filter((x) => x.better && x.said && x.better.toLowerCase() !== x.said.toLowerCase() &&
+    said.some((s) => s.toLowerCase().includes(x.said.toLowerCase().slice(0, 12)))).slice(0, 3);
+}
+function parseMemory(raw, rec) {
+  const facts = [], threads = [];
+  for (const l of String(raw || '').split('\n')) {
+    const m = l.match(/^\s*(?:[-*]\s*)?(FACT|ONGOING)\s*:\s*(.+)$/i);
+    if (!m) continue;
+    const t = m[2].trim().replace(/^["']|["']$/g, '').slice(0, 140);
+    if (!t || /\b(?:health|sick|money|divorce)\b/i.test(t)) continue;
+    (m[1].toUpperCase() === 'FACT' ? facts : threads).push(t);
+  }
+  return { facts: facts.slice(0, 4), threads: threads.slice(0, 3) };
+}
+function addLocalMemory(found, who) {
+  if (!found.facts.length && !found.threads.length) return;
+  const cur = getMemory();
+  const now = Date.now();
+  const key = (t) => String(t).toLowerCase().replace(/[^a-z0-9가-힣]+/g, ' ').trim();
+  const have = new Set(cur.facts.map((x) => key(x.t)));
+  const facts = found.facts.filter((t) => !have.has(key(t))).map((t) => ({ t, at: now })).concat(cur.facts);
+  const haveT = new Set(cur.threads.map((x) => key(x.t)));
+  const fresh = cur.threads.filter((x) => now - x.at < 21 * 86400000);
+  const threads = found.threads.filter((t) => !haveT.has(key(t))).map((t) => ({ t, who, at: now })).concat(fresh);
+  setMemory({ facts, threads });
+}
+async function loadLocalFeedback(rec, body, f) {
+  const mine = rec.lines.filter((l) => l.me).map((l) => l.t);
+  const said = mine.map((t) => '- ' + t).join('\n');
+  let fixes = [];
+  try { fixes = parseFixes(await askAI(localFixPrompt(), [{ role: 'user', text: said }], { json: false, maxTokens: 300 }), rec); } catch (e) { if (/NOMODEL/.test(e.message)) throw e; }
+  if (!rec.memDone) {
+    try {
+      addLocalMemory(parseMemory(await askAI(localMemoryPrompt(), [{ role: 'user', text: said }], { json: false, maxTokens: 200 }), rec), rec.who);
+    } catch (e) {}
+    rec.memDone = true;
+  }
+  const seen = new Set((rec.slang || []).map((s) => s.term.toLowerCase()));
+  const slang = (rec.slang || []).map((s) => ({ term: s.term, ko: s.ko, when: s.when, ex: s.ex }));
+  // two expressions they haven't met yet, to try next time
+  const book = db.get('slangbook', {});
+  const pool = EXPR.filter((x) => !seen.has(x.term.toLowerCase()) && !book[x.term.toLowerCase()] && x.term.length > 3);
+  const phrases = [];
+  while (phrases.length < 2 && pool.length) { const x = pool.splice(Math.floor(Math.random() * pool.length), 1)[0]; phrases.push({ en: x.term, ko: x.ko + ' · ' + x.when }); }
+  const fb = { note: localNote(rec, f, fixes), fixes, slang, phrases, topic: '' };
+  updateCall(rec.id, { fb, memDone: true });
+  rec.fb = fb;
+  if (fbEl && body.isConnected) paintFeedback(body, fb);
 }
 
 function paintFeedback(body, fb) {
@@ -1219,11 +1440,17 @@ function boot() {
   $('#tabs').addEventListener('click', (e) => { const b = e.target.closest('[data-t]'); if (b) go(b.dataset.t); });
   N.bars(!isDark());
   absorbEvents();
+  readModel();
   render();
+  paintModel();
   N.ready();
   const l = N.consumeLaunch();
   if (l) handleLaunch(l);
   // keep the native alarm in step with what's saved here
   N.saveSchedules(JSON.stringify(getSchedules()));
+  if (!l && isLocal() && MODEL.state === 'none' && !db.get('modelAsked', false)) {
+    db.set('modelAsked', true);
+    setTimeout(() => { if (!call && !ringing) modelSheet(); }, 600);
+  }
 }
 boot();

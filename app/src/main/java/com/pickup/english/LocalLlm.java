@@ -4,6 +4,7 @@ import android.content.Context;
 
 import com.google.mediapipe.tasks.genai.llminference.LlmInference;
 import com.google.mediapipe.tasks.genai.llminference.LlmInferenceSession;
+import com.google.mediapipe.tasks.genai.llminference.PromptTemplates;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -73,6 +74,7 @@ final class LocalLlm {
                 o.put("state", "none");
             }
             o.put("estimate", Store.getLong(c, "llm_estimate", 1_600_000_000L));
+            o.put("free", dir(c).getUsableSpace());
         } catch (Exception ignored) {
         }
         return o;
@@ -140,10 +142,12 @@ final class LocalLlm {
                     int kv = 1280;
                     Matcher m = Pattern.compile("ekv(\\d+)").matcher(low);
                     if (m.find()) kv = Integer.parseInt(m.group(1));
-                    // prefer a context near 4096; bigger costs memory, smaller fills up mid-call
+                    long size = s.optLong("size", 0);
+                    if (size > 3_000_000_000L) continue; // unquantized copies are too big for a phone
+                    // prefer a context near 4096 (bigger costs memory, smaller fills up mid-call), then the smaller file
                     int score = kv > 4096 ? 4096 - (kv - 4096) / 2 : kv;
                     int bestScore = bestKv > 4096 ? 4096 - (bestKv - 4096) / 2 : bestKv;
-                    if (best == null || score > bestScore) {
+                    if (best == null || score > bestScore || (score == bestScore && size > 0 && size < bestSize)) {
                         best = n;
                         bestKv = kv;
                         bestSize = s.optLong("size", 0);
@@ -272,6 +276,13 @@ final class LocalLlm {
                 .setTopK(40)
                 .setTopP(0.95f)
                 .setTemperature(0.8f)
+                // We write the chat markup ourselves (system prompt, history, turns), so the
+                // model file's own per-message wrapping is switched off.
+                .setPromptTemplates(PromptTemplates.builder()
+                        .setUserPrefix("").setUserSuffix("")
+                        .setModelPrefix("").setModelSuffix("")
+                        .setSystemPrefix("").setSystemSuffix("")
+                        .build())
                 .build();
         return LlmInferenceSession.createFromOptions(engine, so);
     }
